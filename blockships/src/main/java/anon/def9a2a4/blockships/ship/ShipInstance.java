@@ -32,6 +32,7 @@ public class ShipInstance {
     private static int TNT_FUSE_TICKS = 80;
     private static boolean POSITION_SYNC_ENABLED = true;
     private static double POSITION_SYNC_THRESHOLD_SQ = 0.02 * 0.02;
+    private static boolean ROTATION_INTERPOLATION_FIX = true;
 
     /**
      * Loads global physics config values from plugin config.
@@ -49,6 +50,7 @@ public class ShipInstance {
         POSITION_SYNC_ENABLED = cfg.getBoolean("physics.position-sync-enabled", true);
         double threshold = cfg.getDouble("physics.position-sync-threshold", 0.02);
         POSITION_SYNC_THRESHOLD_SQ = threshold * threshold;
+        ROTATION_INTERPOLATION_FIX = cfg.getBoolean("physics.rotation-interpolation-fix", true);
         ShipDamageSettings.load(cfg, plugin.getLogger());
         plugin.getLogger().info("Cannons: TNT " + (TNT_ENABLED
             ? "enabled (fuse " + TNT_FUSE_TICKS + " ticks)"
@@ -680,6 +682,14 @@ public class ShipInstance {
             if (!still || !stillLastTick) mechanism.repositionDriven(physics.currentYaw - spawnYaw);
             stillLastTick = still;
 
+            // Ease rotation on the client. repositionDriven() sets each display's new transformation matrix
+            // but never restarts its interpolation, so clients snap to every tick's angle (a vibration while
+            // turning). Restarting it right after the matrix update makes clients ease into it over the displays'
+            // interpolation duration (2 ticks). Only on ticks where the heading changed.
+            if (ROTATION_INTERPOLATION_FIX && physics.currentYaw != previousYaw) {
+                restartDisplayInterpolation();
+            }
+
             // Smoothness (native parity): repositionDriven sets only the vehicle's setVelocity dead-reckoning
             // hint, so the vehicle is tracker-updated every ~3 ticks and rubber-bands against the mechanism's
             // every-tick collider teleports. Send the same per-tick ENTITY_TELEPORT position-sync packet the
@@ -744,20 +754,42 @@ public class ShipInstance {
         if (!positionSyncInitialized) {
             positionSyncInitialized = true;
             try {
-                Class.forName("com.comphenix.protocol.ProtocolLibrary");
                 // Find NMS PositionMoveRotation constructor: (Vec3, Vec3, float, float)
                 Class<?> pmrClass = Class.forName("net.minecraft.world.entity.PositionMoveRotation");
                 Class<?> vec3Class = Class.forName("net.minecraft.world.phys.Vec3");
                 vec3Constructor = vec3Class.getConstructor(double.class, double.class, double.class);
                 posRotConstructor = pmrClass.getConstructor(vec3Class, vec3Class, float.class, float.class);
+
+                boolean protocolLibPresent;
+                try {
+                    Class.forName("com.comphenix.protocol.ProtocolLibrary");
+                    protocolLibPresent = true;
+                } catch (ClassNotFoundException | NoClassDefFoundError e) {
+                    protocolLibPresent = false;
+                }
+
+                if (protocolLibPresent) {
+                    positionSyncDirect = false;
+                    DebugLog.log("[PositionSync] Vehicle position sync enabled (ProtocolLib)");
+                } else {
+                    // Without ProtocolLib, build the same ENTITY_TELEPORT packet with NMS and hand it to
+                    // each player's connection directly, instead of turning the per-tick sync off.
+                    initDirectPositionSync(pmrClass);
+                    positionSyncDirect = true;
+                    plugin.getLogger().info("[PositionSync] Vehicle position sync enabled (direct packets, no ProtocolLib)");
+                }
                 positionSyncAvailable = true;
-                DebugLog.log("[PositionSync] Vehicle position sync enabled");
             } catch (Exception | NoClassDefFoundError e) {
                 positionSyncAvailable = false;
-                plugin.getLogger().warning("[PositionSync] Vehicle position sync unavailable: " + e.getMessage());
+                plugin.getLogger().warning("[PositionSync] Vehicle position sync unavailable: " + e);
             }
         }
         if (!positionSyncAvailable) return;
+
+        if (positionSyncDirect) {
+            sendVehiclePositionSyncDirect(loc, velocity);
+            return;
+        }
 
         try {
             com.comphenix.protocol.ProtocolManager pm = com.comphenix.protocol.ProtocolLibrary.getProtocolManager();
@@ -788,6 +820,78 @@ public class ShipInstance {
         } catch (NoClassDefFoundError | Exception e) {
             positionSyncAvailable = false;
             plugin.getLogger().warning("[PositionSync] Failed to send position packet, disabling: " + e.getMessage());
+        }
+    }
+
+    // Restart client-side transform interpolation on every display riding the ship's vehicle
+    // (vehicle -> parent display -> block displays). setInterpolationDelay forces a resync even when the value is
+    // unchanged, and it travels in the same metadata update as the new matrix.
+    private static boolean rotationFixLogged = false;
+
+    private void restartDisplayInterpolation() {
+        if (vehicle == null) return;
+        if (!rotationFixLogged) {
+            rotationFixLogged = true;
+            plugin.getLogger().info("[RotationInterp] Restarting display interpolation on turns");
+        }
+        restartInterpolationIn(vehicle, 0);
+    }
+
+    private static void restartInterpolationIn(org.bukkit.entity.Entity entity, int depth) {
+        if (depth > 4) return;
+        for (org.bukkit.entity.Entity passenger : entity.getPassengers()) {
+            if (passenger instanceof org.bukkit.entity.Display display) {
+                display.setInterpolationDelay(0);
+            }
+            restartInterpolationIn(passenger, depth + 1);
+        }
+    }
+
+    // Direct (ProtocolLib-free) position sync. Same packet as above, sent through
+    // ServerPlayer.connection.send(Packet). Class and member names are Mojang's, which Paper uses at runtime.
+    private static volatile boolean positionSyncDirect = false;
+    private static volatile java.lang.reflect.Constructor<?> teleportPacketConstructor = null;
+    private static volatile java.lang.reflect.Field playerConnectionField = null;
+    private static volatile java.lang.reflect.Method connectionSendMethod = null;
+    private static volatile java.lang.reflect.Method craftPlayerGetHandle = null;
+
+    private static void initDirectPositionSync(Class<?> pmrClass) throws ReflectiveOperationException {
+        Class<?> packetClass = Class.forName("net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket");
+        Class<?> packetInterface = Class.forName("net.minecraft.network.protocol.Packet");
+        Class<?> serverPlayerClass = Class.forName("net.minecraft.server.level.ServerPlayer");
+        // ClientboundTeleportEntityPacket(int id, PositionMoveRotation change, Set<Relative> relatives, boolean onGround)
+        teleportPacketConstructor = packetClass.getConstructor(int.class, pmrClass, java.util.Set.class, boolean.class);
+        playerConnectionField = serverPlayerClass.getField("connection");
+        connectionSendMethod = playerConnectionField.getType().getMethod("send", packetInterface);
+    }
+
+    private void sendVehiclePositionSyncDirect(Location loc, org.bukkit.util.Vector velocity) {
+        try {
+            Object pos = vec3Constructor.newInstance(loc.getX(), loc.getY(), loc.getZ());
+            double vx = velocity != null ? velocity.getX() : 0;
+            double vy = velocity != null ? velocity.getY() : 0;
+            double vz = velocity != null ? velocity.getZ() : 0;
+            Object vel = vec3Constructor.newInstance(vx, vy, vz);
+            Object posRot = posRotConstructor.newInstance(pos, vel, loc.getYaw(), loc.getPitch());
+            // Empty relatives set = absolute position, same as the ProtocolLib path.
+            Object packet = teleportPacketConstructor.newInstance(
+                vehicle.getEntityId(), posRot, java.util.Collections.emptySet(), false);
+
+            for (Player player : vehicle.getTrackedPlayers()) {
+                java.lang.reflect.Method getHandle = craftPlayerGetHandle;
+                if (getHandle == null || !getHandle.getDeclaringClass().isInstance(player)) {
+                    getHandle = player.getClass().getMethod("getHandle");
+                    craftPlayerGetHandle = getHandle;
+                }
+                Object handle = getHandle.invoke(player);
+                Object connection = playerConnectionField.get(handle);
+                if (connection != null) {
+                    connectionSendMethod.invoke(connection, packet);
+                }
+            }
+        } catch (NoClassDefFoundError | Exception e) {
+            positionSyncAvailable = false;
+            plugin.getLogger().warning("[PositionSync] Failed to send direct position packet, disabling: " + e);
         }
     }
 
